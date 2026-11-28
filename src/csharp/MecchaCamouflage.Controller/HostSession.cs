@@ -68,7 +68,10 @@ public sealed class HostSession
         string AlbedoPath,
         string PbrPath,
         int TextureSize,
-        string TempDirectory);
+        string TempDirectory,
+        string StrokesPath = "",
+        int StrokeCount = 0,
+        string StrokeSource = "");
 
     public HostSession(string version, int diagnosticStrokeLimit = 0)
     {
@@ -255,6 +258,197 @@ public sealed class HostSession
     public bool TryLoadImagePreset(string path, out ImagePaintSettings design, out string message) =>
         ImagePresets.TryLoadPreset(path, out design, out message);
 
+    public Task<PaintStrokeRecordingStatus> StartStrokeRecordingAsync(
+        bool restart = false,
+        CancellationToken cancellationToken = default) =>
+        SendStrokeRecordingCommandAsync(
+            JsonSerializer.Serialize(new
+            {
+                type = "start_stroke_recording",
+                restart
+            }),
+            TimeSpan.FromSeconds(120),
+            cancellationToken,
+            "start");
+
+    public Task<PaintStrokeRecordingStatus> StopStrokeRecordingAsync(
+        CancellationToken cancellationToken = default) =>
+        SendStrokeRecordingCommandAsync(
+            "{\"type\":\"stop_stroke_recording\"}",
+            TimeSpan.FromSeconds(120),
+            cancellationToken,
+            "stop");
+
+    public Task<PaintStrokeRecordingStatus> ClearStrokeRecordingAsync(
+        CancellationToken cancellationToken = default) =>
+        SendStrokeRecordingCommandAsync(
+            "{\"type\":\"clear_stroke_recording\"}",
+            TimeSpan.FromSeconds(120),
+            cancellationToken,
+            "clear");
+
+    public Task<PaintStrokeRecordingStatus> GetStrokeRecordingStatusAsync(
+        CancellationToken cancellationToken = default) =>
+        SendStrokeRecordingCommandAsync(
+            "{\"type\":\"stroke_recording_status\"}",
+            TimeSpan.FromSeconds(10),
+            cancellationToken,
+            "status");
+
+    private async Task<PaintStrokeRecordingStatus> SendStrokeRecordingCommandAsync(
+        string payload,
+        TimeSpan timeout,
+        CancellationToken cancellationToken,
+        string label)
+    {
+        try
+        {
+            using var process = Runtime.FindGameProcess(Settings.GameProcessName);
+            if (process is null)
+                return new PaintStrokeRecordingStatus(false, "Game process not found.", false, 0, "", 0);
+            if (!await Runtime.EnsureReadyAsync(process, cancellationToken))
+                return new PaintStrokeRecordingStatus(false, "Bridge is not connected.", false, 0, "", 0);
+            var reply = await Runtime.SendPaintCommandAsync(payload, timeout, cancellationToken);
+            if (!reply.Ok || !reply.Success)
+            {
+                var failure = FriendlyBridgeMessage(
+                    reply.Message.Length > 0 ? reply.Message : reply.Stage);
+                Log.Warn($"Stroke recording {label} failed: {failure}");
+                return new PaintStrokeRecordingStatus(false, failure, false, 0, "", 0);
+            }
+            var status = ParseStrokeRecordingStatus(reply.Raw);
+            if (label == "start")
+                Log.Info($"Stroke recording started | count={status.StrokeCount} | source={status.Source} | recording_source={status.RecordingSource}");
+            else if (label == "stop")
+                Log.Info($"Stroke recording stopped | count={status.StrokeCount} | source={status.Source} | recording_source={status.RecordingSource} | uv_with_brush={status.CapturedPaintAtUVWithBrush} | screen_position={status.CapturedPaintAtScreenPosition} | world_position={status.CapturedPaintAtWorldPosition} | batches={status.CapturedStrokeBatches} | server_batches={status.CapturedServerStrokeBatches} | packed_batches={status.CapturedPackedPaintBatches} | decoded_packed={status.DecodedPackedStrokes} | packed_mode={status.PackedBatchMode} | packed_bytes={status.PackedBatchBytes} | queue={status.CapturedRecordedQueueStrokes} | events={status.PaintEventsObserved}/{status.PaintEventsCaptured} | ignored_receiver={status.PaintEventsIgnoredReceiver} | layout_unavailable={status.PaintEventsLayoutUnavailable} | global_hook={status.GlobalProcessEventHook} | hook_route={status.HookRoute} | packed_route={status.PackedConverterRoute} | zero_reason={status.ZeroCountReason} | discovered={status.DiscoverySummary}");
+            else if (label == "clear")
+                Log.Info("Stroke recording cleared.");
+            return status;
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"Stroke recording {label} failed: " + ex.Message);
+            return new PaintStrokeRecordingStatus(false, ex.Message, false, 0, "", 0);
+        }
+    }
+
+    private static string DescribeDiscoveredPaintFunctions(JsonElement metadata)
+    {
+        if (!metadata.TryGetProperty("discovered_paint_functions", out var entries) ||
+            entries.ValueKind != JsonValueKind.Array)
+        {
+            return "";
+        }
+        var parts = new List<string>();
+        foreach (var entry in entries.EnumerateArray())
+        {
+            if (parts.Count >= 8)
+            {
+                break;
+            }
+            var name = entry.TryGetProperty("name", out var nameElement) &&
+                       nameElement.ValueKind == JsonValueKind.String
+                ? nameElement.GetString() ?? ""
+                : "";
+            if (name.Length == 0)
+            {
+                continue;
+            }
+            var receiverClass = entry.TryGetProperty("receiver_class", out var classElement) &&
+                                classElement.ValueKind == JsonValueKind.String
+                ? classElement.GetString() ?? ""
+                : "";
+            var local = entry.TryGetProperty("local_receiver", out var localElement) &&
+                        localElement.ValueKind is JsonValueKind.True or JsonValueKind.False &&
+                        localElement.GetBoolean();
+            var calls = entry.TryGetProperty("calls", out var callsElement) &&
+                        callsElement.TryGetInt32(out var callsValue)
+                ? callsValue
+                : 0;
+            parts.Add($"{name}@{receiverClass}({(local ? "local" : "remote")},x{calls})");
+        }
+        return string.Join("; ", parts);
+    }
+
+    private static PaintStrokeRecordingStatus ParseStrokeRecordingStatus(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return new PaintStrokeRecordingStatus(true, "", false, 0, "", 0);
+        try
+        {
+            using var document = JsonDocument.Parse(raw);
+            if (!document.RootElement.TryGetProperty("metadata", out var metadata) ||
+                metadata.ValueKind != JsonValueKind.Object)
+            {
+                return new PaintStrokeRecordingStatus(true, "", false, 0, "", 0);
+            }
+            var active = metadata.TryGetProperty("recording_active", out var activeElement) &&
+                         activeElement.ValueKind is JsonValueKind.True or JsonValueKind.False &&
+                         activeElement.GetBoolean();
+            var count = Int(metadata, "stroke_count", 0);
+            var source = Text(metadata, "stroke_source", "");
+            var recordingSource = Text(metadata, "recording_source", "");
+            var capturedUvWithBrush = Int(metadata, "captured_paint_at_uv_with_brush", 0);
+            var capturedScreenPosition = Int(metadata, "captured_paint_at_screen_position", 0);
+            var capturedWorldPosition = Int(metadata, "captured_paint_at_world_position", 0);
+            var discovered = DescribeDiscoveredPaintFunctions(metadata);
+            var globalHook = metadata.TryGetProperty("global_process_event_hook", out var hookElement) &&
+                             hookElement.ValueKind is JsonValueKind.True or JsonValueKind.False &&
+                             hookElement.GetBoolean();
+            var dropped = metadata.TryGetProperty("strokes_dropped", out var droppedElement) &&
+                          droppedElement.TryGetInt64(out var droppedValue)
+                ? droppedValue
+                : 0L;
+            return new PaintStrokeRecordingStatus(
+                true,
+                "",
+                active,
+                count,
+                source,
+                dropped,
+                recordingSource,
+                capturedUvWithBrush,
+                capturedScreenPosition,
+                capturedWorldPosition,
+                Int(metadata, "captured_paint_at_uv", 0),
+                Int(metadata, "captured_stroke_batches", 0),
+                Int(metadata, "captured_server_stroke_batches", 0),
+                Int(metadata, "captured_native_strokes", 0),
+                Int(metadata, "captured_recorded_queue_strokes", 0),
+                Int(metadata, "paint_events_observed", 0),
+                Int(metadata, "paint_events_captured", 0),
+                Int(metadata, "paint_events_ignored_receiver", 0),
+                Int(metadata, "paint_events_layout_unavailable", 0),
+                globalHook,
+                Text(metadata, "zero_count_reason", ""),
+                Int(metadata, "discovery_paint_calls", 0),
+                Int(metadata, "discovery_paint_ignored_receiver", 0),
+                discovered,
+                Int(metadata, "captured_packed_paint_batches", 0),
+                Int(metadata, "decoded_packed_strokes", 0),
+                Int(metadata, "packed_duplicate_strokes", 0),
+                Int(metadata, "packed_batch_mode", 0),
+                Int(metadata, "packed_batch_bytes", 0),
+                Int(metadata, "packed_batch_declared_count", 0),
+                Int(metadata, "packed_batch_group_count", 0),
+                Bool(metadata, "packed_batch_count_mismatch", false),
+                Bool(metadata, "packed_converter_hook", false),
+                Text(metadata, "packed_converter_route", ""),
+                Text(metadata, "packed_converter_failure", ""),
+                Text(metadata, "hook_route", ""),
+                Bool(metadata, "global_process_event_hook_active", false),
+                Bool(metadata, "global_process_event_hook_attempted", false),
+                Int(metadata, "global_process_event_hook_targets", 0),
+                Int(metadata, "global_process_event_hook_installed_targets", 0),
+                Int(metadata, "global_process_event_hook_last_status", 0),
+                Text(metadata, "global_process_event_hook_failure", ""));
+        }
+        catch (JsonException)
+        {
+            return new PaintStrokeRecordingStatus(true, "", false, 0, "", 0);
+        }
+    }
+
     public async Task<PaintTextureExportResult> ExportCurrentPaintTextureAsync(CancellationToken cancellationToken = default)
     {
         lock (paintStateGate)
@@ -287,9 +481,26 @@ public sealed class HostSession
                 var mcpaint = Path.Combine(
                     directory,
                     "paint-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + PaintTextureArchive.Extension);
-                PaintTextureArchive.Write(mcpaint, result.ManifestPath, albedoRgba, pbrRgba, result.AlbedoPng, result.PbrPng);
-                Log.Info($"Paint texture exported | size={result.TextureSize} | file={mcpaint}");
-                return new PaintTextureExportResult(true, "", directory, mcpaint, "", "", result.TextureSize);
+                PaintTextureArchive.Write(
+                    mcpaint,
+                    result.ManifestPath,
+                    albedoRgba,
+                    pbrRgba,
+                    result.AlbedoPng,
+                    result.PbrPng,
+                    string.IsNullOrWhiteSpace(result.StrokesJson) ? null : result.StrokesJson);
+                Log.Info($"Paint texture exported | size={result.TextureSize} | strokes={result.StrokeCount} | file={mcpaint}");
+                return new PaintTextureExportResult(
+                    true,
+                    "",
+                    directory,
+                    mcpaint,
+                    "",
+                    "",
+                    result.TextureSize,
+                    result.StrokesJson,
+                    result.StrokeCount,
+                    result.StrokeSource);
             }
             finally
             {
@@ -316,7 +527,12 @@ public sealed class HostSession
             return new PaintTextureExportResult(false, "Game process not found.", "", "", "", "", 0);
         if (!await Runtime.EnsureReadyAsync(process, cancellationToken))
             return new PaintTextureExportResult(false, "Bridge is not connected.", "", "", "", "", 0);
-        const string payload = "{\"type\":\"export_paint_texture\"}";
+        var strokesOutputPath = Path.Combine(outputDirectory, PaintStrokeFile.FileName);
+        var payload = JsonSerializer.Serialize(new
+        {
+            type = "export_paint_texture",
+            strokes_output_path = strokesOutputPath
+        });
         var reply = await Runtime.SendPaintCommandAsync(payload, TimeSpan.FromSeconds(120), cancellationToken);
         if (!reply.Ok || !reply.Success)
         {
@@ -329,6 +545,9 @@ public sealed class HostSession
         string albedoDump = "";
         string pbrDump = "";
         var size = 0;
+        var strokeCount = 0;
+        var strokeSource = "";
+        var strokesJsonPath = "";
         try
         {
             using var document = JsonDocument.Parse(reply.Raw);
@@ -340,6 +559,29 @@ public sealed class HostSession
             albedoDump = Text(metadata, "albedo_path", "");
             pbrDump = Text(metadata, "pbr_path", "");
             size = Int(metadata, "texture_size", 0);
+            strokeCount = Int(metadata, "stroke_count", 0);
+            strokeSource = Text(metadata, "stroke_source", "");
+            var reportedStrokesPath = Text(metadata, "strokes_path", "");
+            var strokesWritten = metadata.TryGetProperty("strokes_written", out var writtenElement) &&
+                                 writtenElement.ValueKind is JsonValueKind.True or JsonValueKind.False &&
+                                 writtenElement.GetBoolean();
+            if (strokesWritten &&
+                !string.IsNullOrWhiteSpace(reportedStrokesPath) &&
+                File.Exists(reportedStrokesPath) &&
+                PaintStrokeFile.TryReadSummary(reportedStrokesPath, out var strokeSummary, out _))
+            {
+                strokeCount = strokeSummary.Count;
+                if (!string.IsNullOrWhiteSpace(strokeSummary.Source))
+                    strokeSource = strokeSummary.Source;
+                strokesJsonPath = reportedStrokesPath;
+            }
+            else if (File.Exists(strokesOutputPath) &&
+                     PaintStrokeFile.TryReadSummary(strokesOutputPath, out var fallbackSummary, out _))
+            {
+                strokeCount = fallbackSummary.Count;
+                strokeSource = fallbackSummary.Source;
+                strokesJsonPath = strokesOutputPath;
+            }
         }
         catch (JsonException ex)
         {
@@ -394,6 +636,9 @@ public sealed class HostSession
                 pbr_rgba = Path.GetFileName(pbrRgbaPath),
                 albedo_png = Path.GetFileName(albedoPngPath),
                 pbr_png = Path.GetFileName(pbrPngPath),
+                stroke_count = strokeCount,
+                stroke_source = strokeSource,
+                strokes_file = string.IsNullOrWhiteSpace(strokesJsonPath) ? "" : PaintStrokeFile.FileName,
                 created_utc = DateTime.UtcNow
             });
             File.WriteAllText(manifestPath, manifest);
@@ -402,8 +647,18 @@ public sealed class HostSession
         {
             return new PaintTextureExportResult(false, "Could not save the exported texture: " + ex.Message, "", "", "", "", 0);
         }
-        Log.Info($"Paint texture exported | size={size} | manifest={manifestPath}");
-        return new PaintTextureExportResult(true, "", directory, manifestPath, albedoPngPath, pbrPngPath, size);
+        Log.Info($"Paint texture exported | size={size} | strokes={strokeCount} | manifest={manifestPath}");
+        return new PaintTextureExportResult(
+            true,
+            "",
+            directory,
+            manifestPath,
+            albedoPngPath,
+            pbrPngPath,
+            size,
+            strokesJsonPath,
+            strokeCount,
+            strokeSource);
     }
 
     public Task<PaintTextureImportResult> ImportPaintTextureAsync(
@@ -546,6 +801,39 @@ public sealed class HostSession
         return true;
     }
 
+    private static void TryReadPaintStrokesManifest(
+        string manifestPath,
+        out string strokesPath,
+        out int strokeCount,
+        out string strokeSource)
+    {
+        strokesPath = "";
+        strokeCount = 0;
+        strokeSource = "";
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(manifestPath));
+            var root = document.RootElement;
+            var directory = Path.GetDirectoryName(Path.GetFullPath(manifestPath))!;
+            var declaredFile = Text(root, "strokes_file", "");
+            var candidate = Path.Combine(
+                directory,
+                string.IsNullOrWhiteSpace(declaredFile) ? PaintStrokeFile.FileName : declaredFile);
+            if (!File.Exists(candidate))
+                return;
+            if (!PaintStrokeFile.TryReadSummary(candidate, out var summary, out _))
+                return;
+            if (summary.Count <= 0)
+                return;
+            strokesPath = candidate;
+            strokeCount = summary.Count;
+            strokeSource = summary.Source;
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        {
+        }
+    }
+
     private PaintTextureSource? TryPreparePaintTextureSource(string manifestPath, out string message)
     {
         message = "";
@@ -578,7 +866,20 @@ public sealed class HostSession
             }
             if (!TryReadPaintTextureManifest(manifestFile, out var albedoPath, out var pbrPath, out var size, out message))
                 return null;
-            return new PaintTextureSource(manifestFile, albedoPath, pbrPath, size, tempDirectory);
+            TryReadPaintStrokesManifest(
+                manifestFile,
+                out var strokesPath,
+                out var strokeCount,
+                out var strokeSource);
+            return new PaintTextureSource(
+                manifestFile,
+                albedoPath,
+                pbrPath,
+                size,
+                tempDirectory,
+                strokesPath,
+                strokeCount,
+                strokeSource);
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
@@ -643,8 +944,7 @@ public sealed class HostSession
 
     public async Task<PaintTextureReuseResult> StartReusePaintAsync(
         string manifestPath,
-        CancellationToken cancellationToken = default,
-        PaintReplayStrategy strategy = PaintReplayStrategy.Adaptive)
+        CancellationToken cancellationToken = default)
     {
         var source = TryPreparePaintTextureSource(manifestPath, out var message);
         if (source is null)
@@ -654,45 +954,83 @@ public sealed class HostSession
         }
         try
         {
-            double brushSizeTexels;
-            double colorCompressionTolerance;
-            lock (paintStateGate)
+            if (string.IsNullOrWhiteSpace(source.StrokesPath) || source.StrokeCount <= 0)
             {
-                brushSizeTexels = Settings.Image.BrushSizeTexels;
-                colorCompressionTolerance = Settings.Image.ColorCompressionTolerance;
-            }
-            var stepTexels = Math.Max(1, (int)(brushSizeTexels / 2.0));
-            var replay = await ReplayPaintTextureAsync(
-                brushSizeTexels,
-                stepTexels,
-                source.TextureSize,
-                null,
-                source.AlbedoPath,
-                source.PbrPath,
-                colorCompressionTolerance,
-                cancellationToken,
-                strategy);
-            if (!replay.Success)
-            {
-                Log.Warn("Reuse Paint failed: " +
-                         (string.IsNullOrWhiteSpace(replay.Message) ? "unknown error" : replay.Message));
+                const string noStrokes =
+                    "This .mcpaint archive has no recorded brush strokes. " +
+                    "Use Preview to view its saved texture, or export it again after painting with Record active.";
+                Log.Warn("Reuse Paint failed: " + noStrokes);
                 return new PaintTextureReuseResult(
                     false,
-                    replay.Message,
-                    replay.Stage,
+                    noStrokes,
+                    "archive_has_no_strokes",
                     false,
                     false,
-                    replay.TextureSize,
-                    replay.StrokeCount);
+                    source.TextureSize,
+                    0,
+                    false);
+            }
+            var exact = await ReplayRecordedStrokesAsync(
+                source.StrokesPath,
+                source.StrokeCount,
+                source.StrokeSource,
+                cancellationToken,
+                source.AlbedoPath,
+                source.PbrPath,
+                source.TextureSize);
+            if (!exact.Success)
+            {
+                Log.Warn("Reuse Paint failed: " +
+                         (string.IsNullOrWhiteSpace(exact.Message) ? "unknown error" : exact.Message));
+                return new PaintTextureReuseResult(
+                    false,
+                    exact.Message,
+                    exact.Stage,
+                    false,
+                    false,
+                    exact.TextureSize,
+                    exact.StrokeCount,
+                    true);
             }
             return new PaintTextureReuseResult(
                 true,
-                replay.Message,
-                replay.Stage,
+                exact.Message,
+                exact.Stage,
                 false,
                 true,
-                replay.TextureSize,
-                replay.StrokeCount);
+                exact.TextureSize,
+                exact.StrokeCount,
+                true);
+        }
+        finally
+        {
+            if (!string.IsNullOrWhiteSpace(source.TempDirectory))
+                TryDeleteDirectory(source.TempDirectory);
+        }
+    }
+
+    /// <summary>
+    /// Reads a saved archive without applying it anywhere. The returned status
+    /// lets the UI show whether Reuse Paint can run (recorded strokes present)
+    /// or whether only the exact texture Preview is available.
+    /// </summary>
+    public Task<PaintTextureInspectResult> InspectPaintExportAsync(
+        string manifestPath,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var source = TryPreparePaintTextureSource(manifestPath, out var message);
+        if (source is null)
+            return Task.FromResult(new PaintTextureInspectResult(false, message));
+        try
+        {
+            return Task.FromResult(new PaintTextureInspectResult(
+                true,
+                "",
+                source.TextureSize,
+                source.StrokeCount,
+                source.StrokeSource,
+                source.StrokeCount > 0));
         }
         finally
         {
@@ -726,25 +1064,27 @@ public sealed class HostSession
             cancellationToken);
     }
 
-    public async Task<PaintTextureReplayResult> ReplayPaintTextureAsync(
-        double? brushSizeTexels = null,
-        int? stepTexels = null,
-        int? textureSize = null,
-        string? bodyType = null,
+    /// <summary>
+    /// Replays the captured brush values, then checks the rendered result against
+    /// the saved textures when they are available from the archive.
+    /// </summary>
+    public async Task<PaintTextureReplayResult> ReplayRecordedStrokesAsync(
+        string strokesPath,
+        int expectedStrokeCount,
+        string strokeSource = "",
+        CancellationToken cancellationToken = default,
         string? albedoPath = null,
         string? pbrPath = null,
-        double? colorCompressionTolerance = null,
-        CancellationToken cancellationToken = default,
-        PaintReplayStrategy strategy = PaintReplayStrategy.Adaptive)
+        int textureSize = 1024)
     {
         int runGeneration;
         lock (paintStateGate)
         {
             if (PaintRunning || nativePaintMayBeRunning)
             {
-                const string message = "Stop the active paint before replaying a paint export.";
+                const string message = "Stop the active paint before replaying recorded strokes.";
                 Log.Warn("Paint replay failed: " + message);
-                return new PaintTextureReplayResult(false, message, "paint_running");
+                return new PaintTextureReplayResult(false, message, "paint_running", 0, 0, true);
             }
             PaintRunning = true;
             activePaintKind = PaintKind.Reuse;
@@ -761,58 +1101,86 @@ public sealed class HostSession
         TryDeleteProgressSnapshot();
         try
         {
+            if (string.IsNullOrWhiteSpace(strokesPath) || !File.Exists(strokesPath))
+            {
+                const string failureMessage = "The recorded strokes file is missing.";
+                Log.Warn(failureMessage);
+                return new PaintTextureReplayResult(false, failureMessage, "strokes_missing", 0, 0, true);
+            }
             using var process = Runtime.FindGameProcess(Settings.GameProcessName);
             if (process is null)
             {
                 const string failureMessage = "Game process not found.";
                 Log.Warn(failureMessage);
-                return new PaintTextureReplayResult(false, failureMessage, "process_missing");
+                return new PaintTextureReplayResult(false, failureMessage, "process_missing", 0, 0, true);
             }
             if (!await Runtime.EnsureReadyAsync(process, cancellationToken))
             {
                 const string failureMessage = "Bridge is not connected.";
                 Log.Warn(failureMessage);
-                return new PaintTextureReplayResult(false, failureMessage, "bridge_missing");
+                return new PaintTextureReplayResult(false, failureMessage, "bridge_missing", 0, 0, true);
             }
             if (!TryBeginPaintDispatch(runGeneration))
             {
                 const string failureMessage = "Paint: canceled.";
                 Log.Info(failureMessage);
-                return new PaintTextureReplayResult(false, failureMessage, "cancelled");
+                return new PaintTextureReplayResult(false, failureMessage, "cancelled", 0, 0, true);
             }
 
-            var strategyName = strategy switch
+            var payload = JsonSerializer.Serialize(new
             {
-                PaintReplayStrategy.Contour => "contour",
-                PaintReplayStrategy.Dominant => "dominant",
-                _ => "adaptive"
-            };
-            var payload = new Dictionary<string, object>
+                type = "replay_recorded_strokes",
+                strokes_path = strokesPath,
+                stroke_count = expectedStrokeCount,
+                stroke_source = strokeSource,
+                texture_size = textureSize
+            });
+            Log.Info($"Reuse Paint: replaying {expectedStrokeCount} recorded strokes.");
+            var response = await Runtime.SendPaintAsync(payload, cancellationToken);
+            var recorded = ParseReplayMetadata(response.Raw);
+            var replyTextureSize = recorded.TextureSize;
+            var strokeCount = recorded.StrokeCount;
+            var repairStrokes = 0;
+            if (recorded.PreviewCleared)
             {
-                ["type"] = "replay_paint_texture",
-                ["replay_strategy"] = strategyName
-            };
-            if (brushSizeTexels is not null)
-                payload["brush_size_texels"] = brushSizeTexels.Value;
-            if (stepTexels is not null)
-                payload["step_texels"] = stepTexels.Value;
-            if (textureSize is not null)
-                payload["texture_size"] = textureSize.Value;
-            if (!string.IsNullOrWhiteSpace(bodyType))
-                payload["body_type"] = bodyType.Trim();
-            if (!string.IsNullOrWhiteSpace(albedoPath))
-                payload["albedo_path"] = albedoPath;
-            if (!string.IsNullOrWhiteSpace(pbrPath))
-                payload["pbr_path"] = pbrPath;
-            if (colorCompressionTolerance is not null)
-                payload["color_compression_tolerance"] = colorCompressionTolerance.Value;
-
-            Log.Info("Reuse Paint: painting the saved texture onto the body. This may take a while.");
-            var response = await Runtime.SendPaintAsync(
-                JsonSerializer.Serialize(payload),
-                cancellationToken);
+                lock (paintStateGate)
+                {
+                    if (activePaintGeneration == runGeneration)
+                        activePreviewKind = null;
+                }
+            }
+            LogReplayCoverageDiagnostics(response.Raw);
+            if ((response.Success || response.Stage == "recorded_strokes_no_paintable_geometry") &&
+                !string.IsNullOrEmpty(albedoPath) && !string.IsNullOrEmpty(pbrPath))
+            {
+                lock (paintStateGate)
+                {
+                    if (cancelPaintGeneration == runGeneration && cancelState != PaintCancelState.None)
+                    {
+                        return new PaintTextureReplayResult(false, "Paint: canceled.", "cancelled",
+                            replyTextureSize, strokeCount, true);
+                    }
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                var repairPayload = JsonSerializer.Serialize(new
+                {
+                    type = "replay_paint_texture",
+                    coverage_repair = true,
+                    expected_component = recorded.Component,
+                    texture_size = textureSize,
+                    brush_size_texels = 3.0,
+                    albedo_path = albedoPath,
+                    pbr_path = pbrPath
+                });
+                Log.Info("Reuse Paint: checking the rendered texture and filling missing coverage.");
+                response = await Runtime.SendPaintAsync(repairPayload, cancellationToken);
+                var repair = ParseReplayMetadata(response.Raw);
+                repairStrokes = repair.StrokeCount;
+                if (repair.TextureSize > 0)
+                    replyTextureSize = repair.TextureSize;
+            }
             var message = FriendlyBridgeMessage(response.Message.Length > 0 ? response.Message : response.Stage);
-            var (replyTextureSize, strokeCount, usedStrategy, baseStrokes) = ParseReplayMetadata(response.Raw);
+            strokeCount += repairStrokes;
             if (response.Success)
             {
                 lock (paintStateGate)
@@ -821,18 +1189,17 @@ public sealed class HostSession
                         nativePaintMayBeRunning = false;
                 }
                 LogFinalProgressOnce();
-                if (!string.IsNullOrEmpty(usedStrategy))
-                    Log.Info($"Reuse Paint strategy | requested={strategyName} | used={usedStrategy} | base strokes={baseStrokes}");
-                var completed = strokeCount > 0
-                    ? $"Reuse Paint: painted {strokeCount} UV strokes onto the body | size={replyTextureSize}"
-                    : "Reuse Paint: saved texture painted onto the body.";
+                var completed = $"Reuse Paint: replayed {recorded.StrokeCount} recorded strokes" +
+                    (repairStrokes > 0 ? $" and added {repairStrokes} coverage strokes" : "") +
+                    $" | size={replyTextureSize}";
                 Log.Info(completed);
                 return new PaintTextureReplayResult(
                     true,
                     completed,
                     response.Stage,
                     replyTextureSize,
-                    strokeCount);
+                    strokeCount,
+                    true);
             }
             if (IsPaintCancellationMessage(message))
             {
@@ -848,7 +1215,8 @@ public sealed class HostSession
                     message,
                     response.Stage,
                     replyTextureSize,
-                    strokeCount);
+                    strokeCount,
+                    true);
             }
             lock (paintStateGate)
             {
@@ -865,7 +1233,8 @@ public sealed class HostSession
                 message,
                 response.Stage,
                 replyTextureSize,
-                strokeCount);
+                strokeCount,
+                true);
         }
         finally
         {
@@ -886,27 +1255,89 @@ public sealed class HostSession
         }
     }
 
-    private static (int TextureSize, int StrokeCount, string UsedStrategy, int BaseStrokes) ParseReplayMetadata(string raw)
+    private static (int TextureSize, int StrokeCount, string Component, bool PreviewCleared) ParseReplayMetadata(string raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
-            return (0, 0, "", 0);
+            return (0, 0, "", false);
         try
         {
             using var document = JsonDocument.Parse(raw);
             if (!document.RootElement.TryGetProperty("metadata", out var metadata) ||
                 metadata.ValueKind != JsonValueKind.Object)
             {
-                return (0, 0, "", 0);
+                return (0, 0, "", false);
             }
             return (
                 Int(metadata, "texture_size", 0),
                 Int(metadata, "replay_strokes_total", 0),
-                Text(metadata, "replay_strategy_used", ""),
-                Int(metadata, "replay_base_strokes", 0));
+                Text(metadata, "component", ""),
+                metadata.TryGetProperty("replay_preview_cleared", out var previewRestored) &&
+                    previewRestored.ValueKind == JsonValueKind.True);
         }
         catch
         {
-            return (0, 0, "", 0);
+            return (0, 0, "", false);
+        }
+    }
+
+    private void LogReplayCoverageDiagnostics(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return;
+        try
+        {
+            using var document = JsonDocument.Parse(raw);
+            if (!document.RootElement.TryGetProperty("metadata", out var metadata) ||
+                metadata.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+            var parsed = Int(metadata, "replay_strokes_parsed", 0);
+            if (parsed <= 0)
+                return;
+            var paintable = Int(metadata, "replay_strokes_paintable", parsed);
+            var withUv = Int(metadata, "replay_strokes_with_uv", 0);
+            var withoutUv = Int(metadata, "replay_strokes_without_uv", 0);
+            var reconstructed = Int(metadata, "replay_strokes_uv_reconstructed_from_anchor", 0);
+            var skipped = Int(metadata, "replay_strokes_skipped_invalid_geometry", 0);
+            var uniqueUv = Int(metadata, "replay_unique_uv_quantized", 0);
+            var cells = Int(metadata, "replay_coverage_cells", 0);
+            var grid = Int(metadata, "replay_coverage_grid_size", 0);
+            var fraction = Number(metadata, "replay_coverage_fraction", 0.0);
+            var allSame = metadata.TryGetProperty("replay_uv_all_same", out var allSameElement) &&
+                          allSameElement.ValueKind == JsonValueKind.True;
+            var coverageLow = metadata.TryGetProperty("replay_coverage_low", out var coverageLowElement) &&
+                              coverageLowElement.ValueKind == JsonValueKind.True;
+            Log.Info(
+                $"Reuse Paint coverage: strokes={parsed} paintable={paintable} " +
+                $"uv={withUv} uvMissing={withoutUv} uvFromAnchor={reconstructed} " +
+                $"skipped={skipped} uniqueUv={uniqueUv} " +
+                $"cells={cells}/{grid * grid} ({fraction:P1})");
+            if (skipped > 0)
+            {
+                Log.Warn(
+                    "Reuse Paint coverage warning: recorded geometry could not be " +
+                    "mapped to the live mesh; those strokes were omitted instead of " +
+                    "being painted at one corner.");
+            }
+            if (allSame)
+            {
+                Log.Warn(
+                    "Reuse Paint coverage warning: every paintable stroke resolved to " +
+                    "the same UV, so the replay would land in one spot.");
+            }
+            if (coverageLow)
+            {
+                Log.Warn(
+                    "Reuse Paint coverage warning: the archive covers only a small " +
+                    "part of the paint UV grid. Preview shows the whole exported " +
+                    "texture; recorded-stroke replay only repaints what was captured " +
+                    "while Record was active.");
+            }
+        }
+        catch
+        {
+            // Coverage diagnostics are best effort and must never fail a replay.
         }
     }
 

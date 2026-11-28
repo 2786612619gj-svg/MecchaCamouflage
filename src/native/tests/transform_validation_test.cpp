@@ -1,6 +1,8 @@
 #include "../include/sdk.hpp"
 #include "../include/runtime_contract.hpp"
 #include "../include/direct_bridge_abi.hpp"
+#include "../include/packed_paint_batch.hpp"
+#include "../include/paint_stroke_recording.hpp"
 #include "../include/paint_texture_replay.hpp"
 
 #include <algorithm>
@@ -21,6 +23,300 @@ namespace
 
 int main()
 {
+    {
+        constexpr int size = 8;
+        std::vector<std::uint8_t> saved_albedo(size * size * 4, 128);
+        std::vector<std::uint8_t> saved_pbr(size * size * 4, 64);
+        auto current_albedo = saved_albedo;
+        auto current_pbr = saved_pbr;
+        const paint_texture_replay::Texture saved{size, saved_albedo, saved_pbr};
+        const paint_texture_replay::Texture current{size, current_albedo, current_pbr};
+        struct Sample { double u; double v; };
+        const std::vector<Sample> samples{
+            {1.0 / 7.0, 1.0 / 7.0}, {4.0 / 7.0, 3.0 / 7.0}, {1.0 / 7.0, 5.0 / 7.0}};
+
+        // The recorded pass painted the sample centers, but missed a color
+        // texel between them and left the material on another patch untouched.
+        current_albedo[saved.offset(5, 3)] = 0;
+        current_pbr[saved.offset(1, 5) + 1] = 0;
+        current_albedo[saved.offset(1, 1)] = 127;
+        current_albedo[saved.offset(1, 1) + 3] = 0;
+        const auto matching = paint_texture_replay::matching_brush_footprints(
+            saved, current, samples, 1.1 / 7.0);
+        if (matching != std::vector<bool>{true, false, false})
+        {
+            return 205;
+        }
+        constexpr float brush = 1.1f / 7.0f;
+        const auto repair = paint_texture_replay::plan_brush_radii(saved, samples, brush, brush, matching);
+        if (repair != std::vector<float>{0.0f, brush, brush})
+        {
+            return 206;
+        }
+        current_albedo[saved.offset(5, 3)] = 128;
+        current_pbr[saved.offset(1, 5) + 1] = 64;
+        if (paint_texture_replay::matching_brush_footprints(saved, current, samples, brush) !=
+            std::vector<bool>(samples.size(), true))
+        {
+            return 207;
+        }
+    }
+    {
+        // Packed paint batch header round-trip. The RPC carries TArray<uint8>
+        // plus StrokeCount; the header stores the mode, a shared replication
+        // GUID, the declared stroke count, and (grouped mode) a group count.
+        std::array<std::uint8_t, 0x40> packed{};
+        packed[0] = packed_paint_batch::ModeGrouped;
+        for (std::uint8_t index = 0; index < 16; ++index)
+        {
+            packed[1 + index] = static_cast<std::uint8_t>(0x10 + index);
+        }
+        const std::uint32_t declared = 7;
+        packed[0x11] = static_cast<std::uint8_t>(declared & 0xFF);
+        packed[0x12] = static_cast<std::uint8_t>((declared >> 8) & 0xFF);
+        packed[0x13] = static_cast<std::uint8_t>((declared >> 16) & 0xFF);
+        packed[0x14] = static_cast<std::uint8_t>((declared >> 24) & 0xFF);
+        packed[0x15] = 0x03;
+        packed[0x16] = 0x00;
+        const auto grouped = packed_paint_batch::parse_header(
+            packed.data(), packed.size(), declared);
+        if (!grouped.ok ||
+            grouped.mode != packed_paint_batch::ModeGrouped ||
+            grouped.declared_count != declared ||
+            !grouped.count_matches_rpc ||
+            grouped.group_count != 3 ||
+            grouped.payload_offset != packed_paint_batch::GroupedHeaderSize ||
+            grouped.replication_source_id.A != 0x13121110u ||
+            grouped.replication_source_id.B != 0x17161514u ||
+            grouped.replication_source_id.C != 0x1B1A1918u ||
+            grouped.replication_source_id.D != 0x1F1E1D1Cu)
+        {
+            return 132;
+        }
+        packed[0] = packed_paint_batch::ModeDelta;
+        const auto delta = packed_paint_batch::parse_header(
+            packed.data(), packed.size(), declared);
+        if (!delta.ok || delta.mode != packed_paint_batch::ModeDelta ||
+            delta.payload_offset != packed_paint_batch::HeaderSize ||
+            delta.group_count != 0)
+        {
+            return 133;
+        }
+        const auto mismatch = packed_paint_batch::parse_header(
+            packed.data(), packed.size(), declared + 1);
+        if (!mismatch.ok || mismatch.count_matches_rpc)
+        {
+            return 134;
+        }
+        const auto short_header = packed_paint_batch::parse_header(
+            packed.data(), 8, declared);
+        if (short_header.ok || short_header.failure != "packed_header_too_short")
+        {
+            return 135;
+        }
+        packed[0] = 9;
+        const auto bad_mode = packed_paint_batch::parse_header(
+            packed.data(), packed.size(), declared);
+        if (bad_mode.ok || bad_mode.failure != "packed_mode_unsupported")
+        {
+            return 136;
+        }
+        // Per-stroke brush size lives in CompactPaintStroke::Radius; the bridge
+        // captures the game's converter output rather than re-quantising it.
+        if (sizeof(sdk::CompactPaintStroke) != 0x40 ||
+            offsetof(sdk::CompactPaintStroke, Radius) != 0x0C ||
+            offsetof(sdk::CompactPaintStroke, AlbedoColor) != 0x10 ||
+            offsetof(sdk::CompactPaintStroke, TargetChannel) != 0x1C ||
+            offsetof(sdk::CompactPaintStroke, ReplicationSourceId) != 0x30)
+        {
+            return 137;
+        }
+    }
+    {
+        // Recorded paint strokes must serialise the raw PaintAtUVWithBrush
+        // parameters and parse back without colour-space or lossy conversion.
+        std::vector<sdk::FPaintStroke> strokes(2);
+        sdk::FPaintStroke first{};
+        first.Uv = {0.123456789, 0.987654321};
+        first.TargetChannel = sdk::EPaintChannel::AlbedoMetallicRoughnessEmissive;
+        first.BrushSettings.Radius = 0.0123456f;
+        first.BrushSettings.Hardness = 0.77f;
+        first.BrushSettings.Opacity = 0.5f;
+        first.BrushSettings.Spacing = 0.25f;
+        first.BrushSettings.Falloff = sdk::EBrushFalloff::Smooth;
+        first.BrushSettings.BlendMode = sdk::EPaintBlendMode::Multiply;
+        first.BrushSettings.Rotation = 0.123f;
+        first.BrushSettings.BrushTexture = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x1234));
+        first.ChannelData.AlbedoColor = {128.0f / 255.0f, 0.2509804f, 0.7529412f, 1.0f};
+        first.ChannelData.Metallic = 0.3f;
+        first.ChannelData.Roughness = 0.65f;
+        first.ChannelData.Height = 0.1f;
+        first.ChannelData.EmissiveColor = 0.2f;
+        first.ChannelData.ApplyMode = sdk::EPaintChannelApplyMode::AlphaBlend;
+        first.bHasWorldPosition = true;
+        first.WorldPosition = {12.5, 34.25, -56.75};
+        first.bHasLocalPosition = true;
+        first.LocalPosition = {1.5, 2.25, 3.75};
+        first.bHasSkeletalTriangleAnchor = true;
+        first.SkeletalTriangleIndex = 42;
+        first.SkeletalTriangleBarycentric = {0.25, 0.5, 0.25};
+        first.EffectiveBrushWorldRadius = 0.0375f;
+        first.EffectiveSubdivisionLevel = 3;
+        first.EffectiveSubdivisionPixelSize = 0.5f;
+        first.EffectiveTemplateResolution = 512;
+        first.EffectiveMaxGeneratedBrushTriangles = 4096;
+        first.EffectiveGutterExpandPixels = 2;
+        first.ReplicationSourceId = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+        strokes[0] = first;
+        // The compact converter can leave Uv at (0,0) and carry only the
+        // skeletal triangle anchor. The archive must remember that Uv is absent
+        // so replay can reconstruct it instead of painting at one corner.
+        sdk::FPaintStroke second{};
+        second.Uv = {0.0, 0.0};
+        second.TargetChannel = sdk::EPaintChannel::Albedo;
+        second.BrushSettings.Radius = 0.02f;
+        second.ChannelData.AlbedoColor = {1.0f, 0.0f, 0.0f, 1.0f};
+        second.bHasWorldPosition = true;
+        second.WorldPosition = {-1.0, -2.0, -3.0};
+        second.bHasLocalPosition = true;
+        second.LocalPosition = {4.0, 5.0, 6.0};
+        second.bHasSkeletalTriangleAnchor = true;
+        second.SkeletalTriangleIndex = 7;
+        second.SkeletalTriangleBarycentric = {0.2, 0.3, 0.5};
+        second.EffectiveBrushWorldRadius = 0.025f;
+        strokes[1] = second;
+
+        const auto json = paint_stroke_recording::serialize(
+            strokes,
+            "unit_test_recording",
+            3,
+            [](std::uintptr_t) { return std::string("Brush.Tip"); });
+        auto parsed = paint_stroke_recording::parse(
+            json,
+            [](const std::string&) { return static_cast<std::uintptr_t>(0); },
+            static_cast<std::uintptr_t>(0xABCD));
+        if (!parsed.ok || parsed.count != 2 || parsed.declared_count != 2 ||
+            parsed.dropped != 3 || parsed.source != "unit_test_recording")
+        {
+            return 194;
+        }
+        const auto& round_trip = parsed.strokes[0];
+        if (std::abs(round_trip.Uv.X - first.Uv.X) > 1e-12 ||
+            std::abs(round_trip.Uv.Y - first.Uv.Y) > 1e-12 ||
+            std::abs(round_trip.BrushSettings.Radius - first.BrushSettings.Radius) > 1e-7f ||
+            std::abs(round_trip.BrushSettings.Hardness - first.BrushSettings.Hardness) > 1e-7f ||
+            round_trip.BrushSettings.Falloff != first.BrushSettings.Falloff ||
+            round_trip.BrushSettings.BlendMode != first.BrushSettings.BlendMode ||
+            std::abs(round_trip.ChannelData.AlbedoColor.R -
+                     first.ChannelData.AlbedoColor.R) > 1e-7f ||
+            std::abs(round_trip.ChannelData.AlbedoColor.G -
+                     first.ChannelData.AlbedoColor.G) > 1e-7f ||
+            std::abs(round_trip.ChannelData.AlbedoColor.B -
+                     first.ChannelData.AlbedoColor.B) > 1e-7f ||
+            std::abs(round_trip.ChannelData.Metallic - first.ChannelData.Metallic) > 1e-7f ||
+            std::abs(round_trip.ChannelData.Roughness - first.ChannelData.Roughness) > 1e-7f ||
+            std::abs(round_trip.ChannelData.Height - first.ChannelData.Height) > 1e-7f ||
+            std::abs(round_trip.ChannelData.EmissiveColor -
+                     first.ChannelData.EmissiveColor) > 1e-7f ||
+            round_trip.ChannelData.ApplyMode != first.ChannelData.ApplyMode ||
+            round_trip.TargetChannel != first.TargetChannel ||
+            reinterpret_cast<std::uintptr_t>(round_trip.BrushSettings.BrushTexture) !=
+                static_cast<std::uintptr_t>(0xABCD))
+        {
+            return 195;
+        }
+        if (parsed.has_uv.size() != 2 || parsed.has_uv[0] != 1 ||
+            parsed.has_uv[1] != 0 || !paint_stroke_recording::stroke_has_uv(first) ||
+            paint_stroke_recording::stroke_has_uv(second))
+        {
+            return 198;
+        }
+        if (!round_trip.bHasWorldPosition ||
+            std::abs(round_trip.WorldPosition.X - first.WorldPosition.X) > 1e-12 ||
+            std::abs(round_trip.WorldPosition.Y - first.WorldPosition.Y) > 1e-12 ||
+            std::abs(round_trip.WorldPosition.Z - first.WorldPosition.Z) > 1e-12 ||
+            !round_trip.bHasLocalPosition ||
+            std::abs(round_trip.LocalPosition.X - first.LocalPosition.X) > 1e-12 ||
+            std::abs(round_trip.LocalPosition.Y - first.LocalPosition.Y) > 1e-12 ||
+            std::abs(round_trip.LocalPosition.Z - first.LocalPosition.Z) > 1e-12 ||
+            !round_trip.bHasSkeletalTriangleAnchor ||
+            round_trip.SkeletalTriangleIndex != first.SkeletalTriangleIndex ||
+            std::abs(round_trip.SkeletalTriangleBarycentric.X -
+                     first.SkeletalTriangleBarycentric.X) > 1e-12 ||
+            std::abs(round_trip.SkeletalTriangleBarycentric.Y -
+                     first.SkeletalTriangleBarycentric.Y) > 1e-12 ||
+            std::abs(round_trip.SkeletalTriangleBarycentric.Z -
+                     first.SkeletalTriangleBarycentric.Z) > 1e-12 ||
+            std::abs(round_trip.EffectiveBrushWorldRadius -
+                     first.EffectiveBrushWorldRadius) > 1e-7f ||
+            round_trip.EffectiveSubdivisionLevel != first.EffectiveSubdivisionLevel ||
+            std::abs(round_trip.EffectiveSubdivisionPixelSize -
+                     first.EffectiveSubdivisionPixelSize) > 1e-7f ||
+            round_trip.EffectiveTemplateResolution != first.EffectiveTemplateResolution ||
+            round_trip.EffectiveMaxGeneratedBrushTriangles !=
+                first.EffectiveMaxGeneratedBrushTriangles ||
+            round_trip.EffectiveGutterExpandPixels != first.EffectiveGutterExpandPixels ||
+            round_trip.ReplicationSourceId.A != first.ReplicationSourceId.A ||
+            round_trip.ReplicationSourceId.B != first.ReplicationSourceId.B ||
+            round_trip.ReplicationSourceId.C != first.ReplicationSourceId.C ||
+            round_trip.ReplicationSourceId.D != first.ReplicationSourceId.D)
+        {
+            return 199;
+        }
+        const auto& anchor_only = parsed.strokes[1];
+        if (anchor_only.Uv.X != 0.0 || anchor_only.Uv.Y != 0.0 ||
+            !anchor_only.bHasSkeletalTriangleAnchor ||
+            anchor_only.SkeletalTriangleIndex != 7 ||
+            std::abs(anchor_only.SkeletalTriangleBarycentric.Z - 0.5) > 1e-12 ||
+            !anchor_only.bHasWorldPosition || !anchor_only.bHasLocalPosition ||
+            std::abs(anchor_only.EffectiveBrushWorldRadius - 0.025f) > 1e-7f)
+        {
+            return 200;
+        }
+        const paint_stroke_recording::TriangleUv triangle_uv{
+            {0.0, 0.5, 1.0},
+            {0.25, 0.75, 0.0}};
+        double reconstructed_u = 0.0;
+        double reconstructed_v = 0.0;
+        if (!paint_stroke_recording::interpolate_triangle_uv(
+                triangle_uv, 0.2, 0.3, 0.5, reconstructed_u, reconstructed_v) ||
+            std::abs(reconstructed_u - 0.65) > 1e-12 ||
+            std::abs(reconstructed_v - 0.275) > 1e-12)
+        {
+            return 201;
+        }
+        auto unsupported_schema = json;
+        const std::string schema{paint_stroke_recording::Schema};
+        const auto schema_pos = unsupported_schema.find(schema);
+        if (schema_pos == std::string::npos)
+        {
+            return 196;
+        }
+        unsupported_schema.replace(schema_pos, schema.size(), "meccha_paint_strokes_unknown");
+        if (paint_stroke_recording::parse(
+                unsupported_schema,
+                [](const std::string&) { return static_cast<std::uintptr_t>(0); },
+                0)
+                .ok)
+        {
+            return 197;
+        }
+        // Older archives have no geometry keys. They must keep their old
+        // semantics: u/v are the UV payload even when both are exactly zero.
+        const std::string legacy_json{
+            "{\"schema\":\"meccha_paint_strokes_v1\",\"source\":\"legacy\","
+            "\"count\":1,\"strokes\":[{\"u\":0,\"v\":0,\"radius\":0.01}]}"};
+        auto legacy = paint_stroke_recording::parse(
+            legacy_json,
+            [](const std::string&) { return static_cast<std::uintptr_t>(0); },
+            0);
+        if (!legacy.ok || legacy.has_uv.size() != 1 ||
+            legacy.has_uv[0] != 1 ||
+            !paint_stroke_recording::stroke_has_uv(legacy.strokes[0]))
+        {
+            return 202;
+        }
+    }
     {
         constexpr int size = 64;
         constexpr float radius = 4.0f / size;

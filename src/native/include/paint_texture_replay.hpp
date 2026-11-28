@@ -149,6 +149,50 @@ namespace paint_texture_replay
                sample.v >= 0.0 && sample.v <= 1.0;
     }
 
+    template <typename Sample>
+    std::vector<bool> matching_brush_footprints(const Texture& saved,
+                                                 const Texture& current,
+                                                 const std::vector<Sample>& samples,
+                                                 double radius_uv)
+    {
+        // Ignore one byte of readback rounding and the unused alpha bytes.
+        constexpr int tolerance = 1;
+        std::vector<bool> matching(samples.size(), true);
+        const double radius = radius_uv * (saved.size - 1);
+        const double reach = std::max(0.75, radius);
+        for (std::size_t i = 0; i < samples.size(); ++i)
+        {
+            const auto& sample = samples[i];
+            if (!valid_uv(sample)) continue;
+            const double center_x = sample.u * (saved.size - 1);
+            const double center_y = sample.v * (saved.size - 1);
+            const int left = std::max(0, static_cast<int>(std::ceil(center_x - reach)));
+            const int right = std::min(saved.size - 1, static_cast<int>(std::floor(center_x + reach)));
+            const int top = std::max(0, static_cast<int>(std::ceil(center_y - reach)));
+            const int bottom = std::min(saved.size - 1, static_cast<int>(std::floor(center_y + reach)));
+            for (int y = top; y <= bottom && matching[i]; ++y)
+            {
+                for (int x = left; x <= right && matching[i]; ++x)
+                {
+                    const double dx = x - center_x;
+                    const double dy = y - center_y;
+                    if (dx * dx + dy * dy > reach * reach) continue;
+                    const auto pixel = saved.offset(x, y);
+                    for (std::size_t channel = pixel; channel < pixel + 3; ++channel)
+                    {
+                        if (std::abs(saved.albedo[channel] - current.albedo[channel]) > tolerance ||
+                            std::abs(saved.pbr[channel] - current.pbr[channel]) > tolerance)
+                        {
+                            matching[i] = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return matching;
+    }
+
     // Try wide tiles first, then subdivide the samples that could not be
     // merged. A merged stroke stays centered on a live mesh sample and its
     // disk contains the fine strokes it replaces.

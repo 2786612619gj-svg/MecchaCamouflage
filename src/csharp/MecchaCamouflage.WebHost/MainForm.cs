@@ -1159,6 +1159,14 @@ public sealed class MainForm : Form
                 return HandleSaveImagePreset(command.Payload);
             case "exportCurrentPaint":
                 return await HandleExportCurrentPaintAsync();
+            case "startPaintRecording":
+                return RecordingStatusPayload(await HandleStartPaintRecordingAsync(command.Payload));
+            case "stopPaintRecording":
+                return RecordingStatusPayload(await session.StopStrokeRecordingAsync());
+            case "clearPaintRecording":
+                return RecordingStatusPayload(await session.ClearStrokeRecordingAsync());
+            case "paintRecordingStatus":
+                return RecordingStatusPayload(await session.GetStrokeRecordingStatusAsync());
             case "reusePaintStart":
                 return ApplyPaintResult(await HandleReusePaintStartAsync(command.Payload));
             case "reusePaintStop":
@@ -1167,6 +1175,8 @@ public sealed class MainForm : Form
                 return ApplyPaintResult(await HandleReusePaintPreviewAsync(command.Payload));
             case "reusePaintStopPreview":
                 return ApplyPaintResult(await session.StopReusePaintPreviewAsync());
+            case "inspectPaintExport":
+                return await HandleInspectPaintExportAsync(command.Payload);
             case "listPaintExports":
                 return session.GetLatestPaintExport();
             case "paint":
@@ -1271,9 +1281,65 @@ public sealed class MainForm : Form
             manifestPath = result.ManifestPath,
             albedoPng = result.AlbedoPng,
             pbrPng = result.PbrPng,
-            textureSize = result.TextureSize
+            textureSize = result.TextureSize,
+            strokeCount = result.StrokeCount,
+            strokeSource = result.StrokeSource
         };
     }
+
+    private async Task<PaintStrokeRecordingStatus> HandleStartPaintRecordingAsync(JsonElement payload)
+    {
+        var restart = payload.TryGetProperty("restart", out var restartValue) &&
+                      restartValue.ValueKind is JsonValueKind.True or JsonValueKind.False &&
+                      restartValue.GetBoolean();
+        return await session.StartStrokeRecordingAsync(restart);
+    }
+
+    private static object RecordingStatusPayload(PaintStrokeRecordingStatus status) => new
+    {
+        success = status.Success,
+        message = status.Message,
+        active = status.Active,
+        strokeCount = status.StrokeCount,
+        strokeSource = status.Source,
+        recordingSource = status.RecordingSource,
+        capturedPaintAtUVWithBrush = status.CapturedPaintAtUVWithBrush,
+        capturedPaintAtScreenPosition = status.CapturedPaintAtScreenPosition,
+        capturedPaintAtWorldPosition = status.CapturedPaintAtWorldPosition,
+        capturedPaintAtUV = status.CapturedPaintAtUV,
+        capturedStrokeBatches = status.CapturedStrokeBatches,
+        capturedServerStrokeBatches = status.CapturedServerStrokeBatches,
+        capturedNativeStrokes = status.CapturedNativeStrokes,
+        capturedRecordedQueueStrokes = status.CapturedRecordedQueueStrokes,
+        capturedPackedPaintBatches = status.CapturedPackedPaintBatches,
+        decodedPackedStrokes = status.DecodedPackedStrokes,
+        packedDuplicateStrokes = status.PackedDuplicateStrokes,
+        packedBatchMode = status.PackedBatchMode,
+        packedBatchBytes = status.PackedBatchBytes,
+        packedBatchDeclaredCount = status.PackedBatchDeclaredCount,
+        packedBatchGroupCount = status.PackedBatchGroupCount,
+        packedBatchCountMismatch = status.PackedCountMismatch,
+        packedConverterHook = status.PackedConverterHook,
+        packedConverterRoute = status.PackedConverterRoute,
+        packedConverterFailure = status.PackedConverterFailure,
+        hookRoute = status.HookRoute,
+        paintEventsObserved = status.PaintEventsObserved,
+        paintEventsCaptured = status.PaintEventsCaptured,
+        paintEventsIgnoredReceiver = status.PaintEventsIgnoredReceiver,
+        paintEventsLayoutUnavailable = status.PaintEventsLayoutUnavailable,
+        globalProcessEventHook = status.GlobalProcessEventHook,
+        globalProcessEventHookActive = status.GlobalProcessEventHookActive,
+        globalProcessEventHookAttempted = status.GlobalProcessEventHookAttempted,
+        globalProcessEventHookTargets = status.GlobalProcessEventHookTargets,
+        globalProcessEventHookInstalledTargets = status.GlobalProcessEventHookInstalledTargets,
+        globalProcessEventHookLastStatus = status.GlobalProcessEventHookLastStatus,
+        globalProcessEventHookFailure = status.GlobalProcessEventHookFailure,
+        zeroCountReason = status.ZeroCountReason,
+        discoveryPaintCalls = status.DiscoveryPaintCalls,
+        discoveryPaintIgnoredReceiver = status.DiscoveryPaintIgnoredReceiver,
+        discoverySummary = status.DiscoverySummary,
+        dropped = status.Dropped
+    };
 
     private static bool TryReadPaintExportPath(JsonElement payload, out string manifestPath, out string message)
     {
@@ -1306,21 +1372,27 @@ public sealed class MainForm : Form
     {
         if (!TryReadPaintExportPath(payload, out var manifestPath, out var message))
             return new HostCommandResult(false, message, CommandResultLevel.Warn);
-        var strategy = payload.TryGetProperty("strategy", out var value) ? value.ToString() : "adaptive";
-        PaintReplayStrategy? selection = strategy switch
-        {
-            "adaptive" => PaintReplayStrategy.Adaptive,
-            "contour" => PaintReplayStrategy.Contour,
-            "dominant" => PaintReplayStrategy.Dominant,
-            _ => null
-        };
-        if (selection is null)
-            return new HostCommandResult(false, "The selected paint strategy is invalid.", CommandResultLevel.Warn);
-        var result = await session.StartReusePaintAsync(manifestPath, strategy: selection.Value);
+        var result = await session.StartReusePaintAsync(manifestPath);
         return new HostCommandResult(
             result.Success,
             result.Message,
             result.Success ? CommandResultLevel.Success : CommandResultLevel.Error);
+    }
+
+    private async Task<object> HandleInspectPaintExportAsync(JsonElement payload)
+    {
+        if (!TryReadPaintExportPath(payload, out var manifestPath, out var message))
+            return new { success = false, message };
+        var result = await session.InspectPaintExportAsync(manifestPath);
+        return new
+        {
+            success = result.Success,
+            message = result.Message,
+            textureSize = result.TextureSize,
+            strokeCount = result.StrokeCount,
+            strokeSource = result.StrokeSource,
+            hasRecordedStrokes = result.HasRecordedStrokes
+        };
     }
 
     private async Task<HostCommandResult> HandleReusePaintPreviewAsync(JsonElement payload)
