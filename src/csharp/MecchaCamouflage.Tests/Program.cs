@@ -5951,17 +5951,12 @@ static void ReusePaintUsesRecordedStrokes()
            exact.Contains("strokes_path = strokesPath", StringComparison.Ordinal) &&
            !exact.Contains("import_paint_texture", StringComparison.Ordinal),
         "exact replay must send the raw strokes file instead of importing a texture");
-    var recordedSend = exact.IndexOf("await Runtime.SendPaintAsync(payload, cancellationToken)", StringComparison.Ordinal);
-    var repairSend = exact.IndexOf("await Runtime.SendPaintAsync(repairPayload, cancellationToken)", StringComparison.Ordinal);
-    Assert(recordedSend >= 0 && repairSend > recordedSend &&
-           exact.Contains("expected_component = recorded.Component", StringComparison.Ordinal) &&
-           exact.Contains("coverage_repair = true", StringComparison.Ordinal) &&
-           exact.Contains("response.Stage == \"recorded_strokes_no_paintable_geometry\"", StringComparison.Ordinal),
-        "coverage repair must follow the recorded pass, target the same component, and recover an archive with unusable stroke geometry");
-    Assert(native.Contains("paint_texture_replay::matching_brush_footprints", StringComparison.Ordinal) &&
-           native.Contains("replay_coverage_matched", StringComparison.Ordinal) &&
-           native.Contains("replay_preview_cleared", StringComparison.Ordinal),
-        "coverage repair must compare the rendered channels, skip matching areas, and clear local preview before replay");
+    Assert(CountOccurrences(exact, "await Runtime.SendPaintAsync(") == 1 &&
+           !exact.Contains("replay_paint_texture", StringComparison.Ordinal) &&
+           !exact.Contains("coverage_repair", StringComparison.Ordinal),
+        "Reuse Paint Start must submit only the recorded strokes, with no second texture replay request");
+    Assert(native.Contains("replay_preview_cleared", StringComparison.Ordinal),
+        "recorded-stroke replay must clear local preview before replay");
     Assert(exact.Contains("UsedRecordedStrokes", StringComparison.Ordinal) ||
            exact.Contains(", true)", StringComparison.Ordinal),
         "exact replay results must be flagged as recorded-stroke replay");

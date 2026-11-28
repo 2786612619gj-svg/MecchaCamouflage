@@ -30,17 +30,17 @@ dotnet run --project src/csharp/MecchaCamouflage.Tests/MecchaCamouflage.Tests.cs
 - 使用 **Record → 游戏内绘画 → Stop Recording → Export Paint** 保存原始笔触。**Preview** 读取归档的完整纹理并保留本地快照。无笔触的旧归档仍可用 Preview 查看。
 - **Start** 先按顺序重放归档笔触。UV 缺失或越界时，会尝试用已验证网格与三角锚点还原。若有活动 Preview，先恢复快照，避免本地预览掩盖漏涂。
 
-## 空白补笔
+## 重放范围
 
-笔触列表只覆盖录制期间捕获的笔划。此前 Start 在游戏队列排空后完成，归档完整纹理里未被笔划覆盖的区域会留下空白。
+Start 只提交 `strokes.json` 中可以定位的原始笔划。归档中有 86 笔且都能定位时，实际提交 86 笔。应用日志报告提交数量、从三角锚点还原的笔划数及跳过的笔划数。
 
-修复后，队列排空时读取同一个绘画组件实际渲染的 albedo 和 PBR，与归档逐区域对比。补笔沿用游戏绘画队列，只为存在差异的笔刷覆盖范围生成。若所有录制笔划的几何均无法还原，仍可按归档纹理补画。已匹配区域会直接完成。应用日志分别报告原始笔划数和补笔数。
+Preview 显示完整归档纹理。录制前已有的涂装和录制期间未捕获到的区域可能只在 Preview 里出现。
 
 ## 代码与验证入口
 
 | 入口 | 职责 |
 | --- | --- |
-| [HostSession.cs](../src/csharp/MecchaCamouflage.Controller/HostSession.cs) | 准备归档、按顺序执行录制回放和补笔 |
+| [HostSession.cs](../src/csharp/MecchaCamouflage.Controller/HostSession.cs) | 准备归档并发起录制笔划回放 |
 | [bridge.cpp](../src/native/bridge/bridge.cpp) | 解析笔触、还原 Preview、纹理读回和游戏队列 |
 | [paint_stroke_recording.hpp](../src/native/include/paint_stroke_recording.hpp) | 笔触 JSON 和几何字段 |
 | [paint_texture_replay.hpp](../src/native/include/paint_texture_replay.hpp) | 原始纹理采样、覆盖范围比较与补笔规划 |
@@ -48,4 +48,4 @@ dotnet run --project src/csharp/MecchaCamouflage.Tests/MecchaCamouflage.Tests.cs
 | [paint-stroke-recording.md](paint-stroke-recording.md) | 录制路由、归档兼容和诊断 |
 | [runtime-paint-replication-validation.md](runtime-paint-replication-validation.md) | 联机验证步骤 |
 
-原生回归覆盖笔触中心之间残留的空白、只有材质不同的区域，以及已经匹配时的免补笔行为。Windows 游戏内验证应使用同一份归档和同一体型，对照 Preview、Start 后本机画面及另一名玩家看到的结果。补笔仍使用有限尺寸的笔刷，像素级一致性和实际耗时以游戏验证为准。
+Windows 游戏内验证应使用同一份归档和同一体型，核对 Start 实际提交的笔划数，并对照 Preview、Start 后本机画面及另一名玩家看到的结果。

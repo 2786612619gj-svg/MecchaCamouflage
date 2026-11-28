@@ -135,9 +135,8 @@ stroke list. The typical flow is:
    recorded strokes together with the exported albedo/PBR texture.
 6. Later, select that archive and press **Reuse Paint → Start**. The host sends
    the recorded strokes to the game, which applies them through
-   `PaintAtUVWithBrush`. After the game finishes the original strokes, the
-   bridge compares the rendered albedo and PBR against the saved texture and
-   submits coverage strokes for mismatched areas on the same mesh.
+   `PaintAtUVWithBrush` in recording order. The replay submits one stroke for
+   each recorded stroke with resolvable geometry.
 7. The status line under the path shows the recorded-stroke count for the
    selected archive, so an archive can be checked before applying anything.
 
@@ -191,8 +190,8 @@ A stroke-aware archive contains:
 - `pbr.rgba` / `pbr.png`
 - `strokes.json` (raw recorded stroke list)
 
-Reuse Paint Start requires recorded strokes and automatically checks the
-resulting texture coverage. Older `.mcpaint` files with no `strokes.json` remain
+Reuse Paint Start requires recorded strokes. Older `.mcpaint` files with no
+`strokes.json` remain
 valid for **Preview**, which imports the exported albedo/PBR texture locally
 and restores the previous snapshot when preview is stopped. Pressing **Start**
 on a texture-only archive shows a clear message directing the user to Preview
@@ -200,11 +199,8 @@ or to export again after recording strokes. Nothing is applied to other
 players by Preview.
 
 If a Preview is active when Start begins, the bridge restores the saved local
-snapshot first. A complete local Preview would otherwise hide missing strokes
-from the post-replay texture comparison. A geometry-only failure can still
-run coverage repair from the saved texture. A paint target change or failed
-texture readback reports an error. The application log reports the recorded and
-coverage stroke counts separately.
+snapshot first. The application log reports how many original strokes were
+submitted and whether any geometry could not be resolved.
 
 ## Native implementation and lifecycle
 

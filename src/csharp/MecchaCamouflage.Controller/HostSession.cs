@@ -975,9 +975,7 @@ public sealed class HostSession
                 source.StrokeCount,
                 source.StrokeSource,
                 cancellationToken,
-                source.AlbedoPath,
-                source.PbrPath,
-                source.TextureSize);
+                textureSize: source.TextureSize);
             if (!exact.Success)
             {
                 Log.Warn("Reuse Paint failed: " +
@@ -1065,16 +1063,13 @@ public sealed class HostSession
     }
 
     /// <summary>
-    /// Replays the captured brush values, then checks the rendered result against
-    /// the saved textures when they are available from the archive.
+    /// Replays the brush values from the recording in their original order.
     /// </summary>
     public async Task<PaintTextureReplayResult> ReplayRecordedStrokesAsync(
         string strokesPath,
         int expectedStrokeCount,
         string strokeSource = "",
         CancellationToken cancellationToken = default,
-        string? albedoPath = null,
-        string? pbrPath = null,
         int textureSize = 1024)
     {
         int runGeneration;
@@ -1140,7 +1135,6 @@ public sealed class HostSession
             var recorded = ParseReplayMetadata(response.Raw);
             var replyTextureSize = recorded.TextureSize;
             var strokeCount = recorded.StrokeCount;
-            var repairStrokes = 0;
             if (recorded.PreviewCleared)
             {
                 lock (paintStateGate)
@@ -1150,37 +1144,7 @@ public sealed class HostSession
                 }
             }
             LogReplayCoverageDiagnostics(response.Raw);
-            if ((response.Success || response.Stage == "recorded_strokes_no_paintable_geometry") &&
-                !string.IsNullOrEmpty(albedoPath) && !string.IsNullOrEmpty(pbrPath))
-            {
-                lock (paintStateGate)
-                {
-                    if (cancelPaintGeneration == runGeneration && cancelState != PaintCancelState.None)
-                    {
-                        return new PaintTextureReplayResult(false, "Paint: canceled.", "cancelled",
-                            replyTextureSize, strokeCount, true);
-                    }
-                }
-                cancellationToken.ThrowIfCancellationRequested();
-                var repairPayload = JsonSerializer.Serialize(new
-                {
-                    type = "replay_paint_texture",
-                    coverage_repair = true,
-                    expected_component = recorded.Component,
-                    texture_size = textureSize,
-                    brush_size_texels = 3.0,
-                    albedo_path = albedoPath,
-                    pbr_path = pbrPath
-                });
-                Log.Info("Reuse Paint: checking the rendered texture and filling missing coverage.");
-                response = await Runtime.SendPaintAsync(repairPayload, cancellationToken);
-                var repair = ParseReplayMetadata(response.Raw);
-                repairStrokes = repair.StrokeCount;
-                if (repair.TextureSize > 0)
-                    replyTextureSize = repair.TextureSize;
-            }
             var message = FriendlyBridgeMessage(response.Message.Length > 0 ? response.Message : response.Stage);
-            strokeCount += repairStrokes;
             if (response.Success)
             {
                 lock (paintStateGate)
@@ -1189,9 +1153,7 @@ public sealed class HostSession
                         nativePaintMayBeRunning = false;
                 }
                 LogFinalProgressOnce();
-                var completed = $"Reuse Paint: replayed {recorded.StrokeCount} recorded strokes" +
-                    (repairStrokes > 0 ? $" and added {repairStrokes} coverage strokes" : "") +
-                    $" | size={replyTextureSize}";
+                var completed = $"Reuse Paint: replayed {strokeCount} recorded strokes | size={replyTextureSize}";
                 Log.Info(completed);
                 return new PaintTextureReplayResult(
                     true,
@@ -1255,28 +1217,27 @@ public sealed class HostSession
         }
     }
 
-    private static (int TextureSize, int StrokeCount, string Component, bool PreviewCleared) ParseReplayMetadata(string raw)
+    private static (int TextureSize, int StrokeCount, bool PreviewCleared) ParseReplayMetadata(string raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
-            return (0, 0, "", false);
+            return (0, 0, false);
         try
         {
             using var document = JsonDocument.Parse(raw);
             if (!document.RootElement.TryGetProperty("metadata", out var metadata) ||
                 metadata.ValueKind != JsonValueKind.Object)
             {
-                return (0, 0, "", false);
+                return (0, 0, false);
             }
             return (
                 Int(metadata, "texture_size", 0),
                 Int(metadata, "replay_strokes_total", 0),
-                Text(metadata, "component", ""),
                 metadata.TryGetProperty("replay_preview_cleared", out var previewRestored) &&
                     previewRestored.ValueKind == JsonValueKind.True);
         }
         catch
         {
-            return (0, 0, "", false);
+            return (0, 0, false);
         }
     }
 
